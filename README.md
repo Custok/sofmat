@@ -59,6 +59,9 @@ And **~4× a single unified-memory desktop box** on the exact same model + specu
 
 Prefill (ingesting the prompt) and decode (generating tokens) want opposite things from a GPU. On the same engine a long prompt takes it over and every stream in flight stalls. sofmat runs them on **separate nodes** and moves the prompt's **KV cache** from the prefill node to the decode node, which then only has to process a single token.
 
+<!-- panel screenshot, cropped to the two instances (sanitized: anonymized node labels, no infra IPs) -->
+![The two instances during the run — decode: GEN 927 tok · 59.6 tk/s; prefill: PROMPT 24576 / 31334 · 1637.7 tk/s](assets/panel-prefill-decode-cards.png)
+
 <!-- panel screenshot (sanitized: anonymized node labels, no infra IPs) -->
 ![sofmat live panel — decode streaming at ~60 tok/s while the prefill node ingests a 32k-token prompt](assets/panel-prefill-decode-live.png)
 
