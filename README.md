@@ -6,14 +6,25 @@
 
 sofmat does two things on top of llama.cpp:
 
-- **Pools the GPUs of several machines** to serve one model that fits on none of them. Point any OpenAI client at one endpoint; sofmat runs the model split across every GPU in your cluster.
-- **Disaggregates prefill from decode**: a long prompt is ingested on one node and its **KV cache is handed off to the node that generates**, so a big prompt never stalls the streams already running.
+1. **[One large model split across machines](#mode-1--one-large-model-split-across-several-machines)** — pools the GPUs of several machines to serve a model that fits on none of them. Point any OpenAI client at one endpoint; sofmat runs the model across every GPU in your cluster.
+2. **[Prefill/decode with KV-cache hand-off](#mode-2--prefilldecode-with-kv-cache-hand-off)** — a long prompt is ingested on one node and its **KV cache is handed off to the node that generates**, so a big prompt never stalls the streams already running.
 
 Consumer hardware and TCP — no InfiniBand, no RDMA.
 
 > Early, built in the open. Apache-2.0.
 
-## What it achieves today
+## The two modes at a glance
+
+| | **Mode 1 — one model split across machines** | **Mode 2 — prefill/decode with KV hand-off** |
+|---|---|---|
+| The problem | The model is too big for any single machine | A long prompt freezes every stream already running on that engine |
+| What sofmat does | Layers across hosts, tensors across each host's GPUs: one model, one instance | The prompt is ingested on one node; its KV cache is handed to the node that generates |
+| What crosses the network | The per-token activation (~10 KB) | The slot state (≈ 1.4 GB for a 32k-token prompt) |
+| Measured | 27B BF16 (55 GB) over 3 nodes / 5 GPUs → ~32 tok/s | A running stream holds **53–57 tok/s** instead of dropping to **1.4–2.2 tok/s** |
+
+The two modes are independent and combine: a deployment can run one, the other, or both.
+
+## Mode 1 — one large model split across several machines
 
 A **27B** model at **Q8** precision with a **150k-token context**, served across **two nodes of consumer GPUs** (16 GB each) over standard **10 GbE**, at **up to ~70 tokens/s** single-stream decode (content-dependent) — with full **8/8 needle-in-a-haystack recall** at 150k.
 
@@ -21,30 +32,6 @@ A **27B** model at **Q8** precision with a **150k-token context**, served across
 ![sofmat live panel — 27B Q8 as a single instance, 150k context, ~70 tok/s across 2 nodes / 3 GPUs](assets/panel-q8-single.png)
 
 **27B · Q8_0 · 29 GB of weights · 150k-token context · 2 hosts / 3 GPUs → up to ~70 tok/s** (content-dependent). Served as a single decode instance — the run shown above.
-
-The panel also shows sofmat's **disaggregated prefill/decode** — the same **27B Q8 (29 GB) at 150k** split into two roles on separate GPUs: a **prefill** stage (**1 host / 2 GPUs**) ingests the prompt while a separate **decode** stage (**2 hosts / 3 GPUs**) streams the answer — different jobs at once, on different GPUs. Prompt-ingestion and generation are separate metrics, not additive: prefill *reads the prompt* at **~1,600 tokens/s** while decode *streams the answer* at **~65 tok/s**. Splitting the phases is what keeps them from fighting over the same GPUs: interference drops from **~5.8× slowdown** (prefill and decode co-located) to **~1.0×** (disaggregated) — near-total isolation, so one user's huge prompt never stalls another user's token stream. The live **KV hand-off** between the two stages is implemented (v202609061750+): a long prompt is prefilled on its own node, the engine's saved slot state is pulled straight to the decode node and restored there, and the decode processes a single token (`prompt_n = 1`) — measured on a 27B Q6_K pair over 10 GbE: state ≈ 19 KB/token, hand-off 0.35 / 0.9 / 2.2 s at 8k / 32k / 100k tokens. With another user streaming on the decode, a 32k prompt sent to the decode directly drops that stream to **3.4 tok/s**; sent through the gateway it stays at **~38 tok/s**. One engine-side gap had to be closed on the way: llama-server's slot save file does not carry the speculative (MTP) draft context, so a state restored in another process generated at half speed; the bundled patch (`docs/patches/llama-a3b1eff-slot-save-dft.patch`) writes it as a `.dft` sidecar that the hand-off ships along, and post-hand-off generation is back to **60-66 tok/s** (= direct). At 46k tokens the disaggregated path is even faster end-to-end than the decode alone (28 s vs 36 s). Policy: `kv_handoff: always` or `busy` (offload only while the decode serves others) — see `docs/design/kv-handoff-desagregado.md`.
-
-<!-- panel screenshot (sanitized: anonymized node labels, no infra IPs) -->
-![sofmat live panel — 27B Q8 disaggregated into prefill + decode roles, 150k context](assets/panel-q8.png)
-
-### Prefill/decode with KV hand-off — re-measured 2026-11-27
-
-The same test on today's stack: **27B Q6_K, 100k-token context, 4 slots, MTP speculation**, two nodes of 2× consumer 16 GB GPUs over 10 GbE. One stream is already generating on the decode node when a **cold 32k-token prompt** arrives. Two runs, wall-clock:
-
-| The 32k prompt goes… | Stream already running | Longest pause between its tokens |
-|---|---|---|
-| nowhere (stream alone, reference) | 58–60 tok/s | 0.05 s |
-| **straight to the decode node** | **1.4–2.2 tok/s** for ~11 s | 2.8 s |
-| **through the gateway** (prefill node + KV hand-off) | **53–57 tok/s** | 0.28 s |
-
-<!-- panel screenshot (sanitized: anonymized node labels, no infra IPs) -->
-![sofmat live panel — decode streaming at ~60 tok/s while the prefill node ingests a 32k-token prompt](assets/panel-prefill-decode-live.png)
-
-The panel during that run: the **decode** instance keeps generating at ~60 tok/s while the **prefill** instance works through the prompt (`PROMPT 24576 / 31334`). After the hand-off the decode node processes **one** token of the prompt (`prompt_n = 1`).
-
-What the hand-off costs today: the slot state for 32k tokens is **1.4 GB** and moves in **~2.0 s** (save 0.41 + transfer 1.28 + restore 0.27) — the transfer runs at the 10 GbE limit. That is more than the 0.9 s measured in September because current llama.cpp writes more into the slot file: besides the KV cache it now carries the **context checkpoints** and the **MTP draft state** inline, so the `.dft` sidecar patch below is only needed on the older engine build. Speculation survives the trip: draft acceptance **32 %** after a hand-off vs **33–34 %** when the same prompt is processed directly.
-
-The hand-off does not make a lone request faster — it protects everyone else. The gateway only uses it for **≥ 8k new tokens**; below that, re-prefilling is cheaper than save + transfer + restore.
 
 **27B · BF16 · 55 GB of weights · 100k-token context · 3 hosts / 5 GPUs → ~32 tok/s.** At **BF16** — full precision, maximum quality — the same **27B** runs as a single instance spread across five GPUs on three nodes, still over plain **10 GbE**:
 
@@ -67,6 +54,36 @@ And **~4× a single unified-memory desktop box** on the exact same model + specu
 
 <!-- reference: the same 27B (qwen3.8-27b), same 55.59 GB, same MTP speculation — both baselines side by side: 1× unified-memory desktop box and 2× A100 -->
 ![The same 27B BF16 + MTP on both reference baselines — a single unified-memory desktop box (top) and 2× A100 (bottom), identical 55.59 GB model](assets/cmp-baselines.png)
+
+## Mode 2 — prefill/decode with KV-cache hand-off
+
+Prefill (ingesting the prompt) and decode (generating tokens) want opposite things from a GPU. On the same engine a long prompt takes it over and every stream in flight stalls. sofmat runs them on **separate nodes** and moves the prompt's **KV cache** from the prefill node to the decode node, which then only has to process a single token.
+
+<!-- panel screenshot (sanitized: anonymized node labels, no infra IPs) -->
+![sofmat live panel — decode streaming at ~60 tok/s while the prefill node ingests a 32k-token prompt](assets/panel-prefill-decode-live.png)
+
+The panel during a real run: the **decode** instance keeps generating at ~60 tok/s while the **prefill** instance works through a 32k-token prompt (`PROMPT 24576 / 31334`). After the hand-off the decode node processes **one** token of that prompt (`prompt_n = 1`).
+
+### Measured 2026-11-27
+
+Stack: **27B Q6_K, 100k-token context, 4 slots, MTP speculation**, two nodes of 2× consumer 16 GB GPUs over 10 GbE. One stream is already generating on the decode node when a **cold 32k-token prompt** arrives. Two runs, wall-clock:
+
+| The 32k prompt goes… | Stream already running | Longest pause between its tokens |
+|---|---|---|
+| nowhere (stream alone, reference) | 58–60 tok/s | 0.05 s |
+| **straight to the decode node** | **1.4–2.2 tok/s** for ~11 s | 2.8 s |
+| **through the gateway** (prefill node + KV hand-off) | **53–57 tok/s** | 0.28 s |
+
+What the hand-off costs today: the slot state for 32k tokens is **1.4 GB** and moves in **~2.0 s** (save 0.41 + transfer 1.28 + restore 0.27) — the transfer runs at the 10 GbE limit. That is more than the 0.9 s measured in September because current llama.cpp writes more into the slot file: besides the KV cache it now carries the **context checkpoints** and the **MTP draft state** inline, so the `.dft` sidecar patch below is only needed on the older engine build. Speculation survives the trip: draft acceptance **32 %** after a hand-off vs **33–34 %** when the same prompt is processed directly.
+
+The hand-off does not make a lone request faster — it protects everyone else. The gateway only uses it for **≥ 8k new tokens**; below that, re-prefilling is cheaper than save + transfer + restore.
+
+### First measurements (September 2026, older engine build)
+
+The panel also shows sofmat's **disaggregated prefill/decode** — the same **27B Q8 (29 GB) at 150k** split into two roles on separate GPUs: a **prefill** stage (**1 host / 2 GPUs**) ingests the prompt while a separate **decode** stage (**2 hosts / 3 GPUs**) streams the answer — different jobs at once, on different GPUs. Prompt-ingestion and generation are separate metrics, not additive: prefill *reads the prompt* at **~1,600 tokens/s** while decode *streams the answer* at **~65 tok/s**. Splitting the phases is what keeps them from fighting over the same GPUs: interference drops from **~5.8× slowdown** (prefill and decode co-located) to **~1.0×** (disaggregated) — near-total isolation, so one user's huge prompt never stalls another user's token stream. The live **KV hand-off** between the two stages is implemented (v202609061750+): a long prompt is prefilled on its own node, the engine's saved slot state is pulled straight to the decode node and restored there, and the decode processes a single token (`prompt_n = 1`) — measured on a 27B Q6_K pair over 10 GbE: state ≈ 19 KB/token, hand-off 0.35 / 0.9 / 2.2 s at 8k / 32k / 100k tokens. With another user streaming on the decode, a 32k prompt sent to the decode directly drops that stream to **3.4 tok/s**; sent through the gateway it stays at **~38 tok/s**. One engine-side gap had to be closed on the way: llama-server's slot save file does not carry the speculative (MTP) draft context, so a state restored in another process generated at half speed; the bundled patch (`docs/patches/llama-a3b1eff-slot-save-dft.patch`) writes it as a `.dft` sidecar that the hand-off ships along, and post-hand-off generation is back to **60-66 tok/s** (= direct). At 46k tokens the disaggregated path is even faster end-to-end than the decode alone (28 s vs 36 s). Policy: `kv_handoff: always` or `busy` (offload only while the decode serves others) — see `docs/design/kv-handoff-desagregado.md`.
+
+<!-- panel screenshot (sanitized: anonymized node labels, no infra IPs) -->
+![sofmat live panel — 27B Q8 disaggregated into prefill + decode roles, 150k context](assets/panel-q8.png)
 
 ## What sofmat is (and isn't)
 
