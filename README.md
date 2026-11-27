@@ -26,6 +26,8 @@ Use either mode on its own, or both together.
 
 A model that fits on no single machine runs as **one instance**: layers are split across hosts, tensors across the GPUs inside each host. Only the per-token activation crosses the network, so ordinary Ethernet is enough.
 
+Measured in August 2026:
+
 | Model | Hardware | Context | Single-stream speed |
 |---|---|---|---|
 | 27B · Q8_0 · 29 GB | 2 hosts / 3 GPUs (16 GB each) | 150k tokens | up to **~70 tok/s**, 8/8 needle-in-a-haystack recall |
@@ -61,16 +63,27 @@ One stream is already running when a cold prompt arrives (27B Q6_K, 100k context
 - **Cost of the hand-off:** 2.6 GB moved in ~3.5 s for 80k tokens (1.4 GB in ~2.0 s for 32k), at the 10 GbE limit.
 - **Automatic:** the gateway only hands off when it pays — from 8k new tokens up, and it leaves warm conversations where they are.
 - **Honest trade-off:** the big prompt itself is not faster (38–39 s vs 32 s direct). The gain is for everyone else.
+- **When it matters:** several users or agents sharing an engine, or large cold prompts. One user with a warm conversation rarely triggers it (see below).
 
 <!-- panel screenshot (sanitized: anonymized node labels, no infra IPs) -->
 ![sofmat live panel — decode streaming at ~60 tok/s while the prefill node ingests a 32k-token prompt](assets/panel-prefill-decode-live.png)
 
 Full numbers, method and history: [`docs/MEASUREMENTS.md`](docs/MEASUREMENTS.md) · design: [`docs/design/kv-handoff-desagregado.md`](docs/design/kv-handoff-desagregado.md).
 
+## What to expect in real use
+
+The tables above are controlled tests. This is a real agent workload instead — 155 turns, 869 model calls, an agent with 92 tools, measured in October 2026 on an earlier version:
+
+- **The prompt cache does most of the work.** Each call reused ~20.8k cached tokens and processed ~125 new ones; first token in **0.33 s** median (0.60 s at p90). A cold turn, with ~17.7k tokens to reprocess, takes **10–12 s**.
+- **sofmat's part is keeping the cache warm:** 867 of 869 calls landed on the slot that already held their conversation. The reuse itself is llama.cpp's.
+- **The KV hand-off fired once in 869 calls.** With a warm history it is rarely needed; it is insurance for the cold, large prompt that arrives while others are generating.
+
+**Not measured:** a head-to-head against a single llama-server on the same workload. These figures do not say "N× faster than llama.cpp", and should not be read that way.
+
 ## How it gets the speed
 
 - **Pipeline parallelism across hosts, tensor parallelism inside each host** — the split that plain Ethernet tolerates.
-- **Speculative decoding with the model's own draft head (MTP)** — ×2.5–2.8 on decode, losslessly.
+- **Speculative decoding with the model's own draft head (MTP)** — ×2.5–2.8 on decode when the model is split across hosts (measured in that topology), losslessly.
 - **Q8 weights and q4 KV cache** — decode is memory-bandwidth-bound: fewer bytes per weight is more tokens per second, and room for 150k of context.
 - **Load-aware tensor split** — took one configuration from 6 tok/s and out-of-memory to ~32 tok/s.
 - **Continuous batching** — concurrent users share the compute.
@@ -82,7 +95,7 @@ Details and the measurement behind each: [`docs/MEASUREMENTS.md`](docs/MEASUREME
 
 sofmat is the **orchestration layer**, not a new inference engine: the math is done by **llama.cpp**. sofmat adds what a single engine does not do on its own — partitioning by memory bandwidth, failover when a node leaves, authenticated transport, prefill/decode disaggregation and network-vs-compute instrumentation. On one node it is just llama.cpp.
 
-It is early, and it is one person's project: expect rough edges, and measure on your own hardware before relying on it.
+It is early, and it is one person's project. All figures come from one cluster of consumer GPUs and one model family; some are months old and each is dated. Expect rough edges, and measure on your own hardware before relying on it.
 
 ## Architecture — a single Go binary
 
