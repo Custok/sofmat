@@ -20,7 +20,7 @@ Consumer hardware and TCP — no InfiniBand, no RDMA.
 | The problem | The model is too big for any single machine | A long prompt freezes every stream already running on that engine |
 | What sofmat does | Layers across hosts, tensors across each host's GPUs: one model, one instance | The prompt is ingested on one node; its KV cache is handed to the node that generates |
 | What crosses the network | The per-token activation (~10 KB) | The slot state (≈ 1.4 GB for a 32k-token prompt) |
-| Measured | 27B BF16 (55 GB) over 3 nodes / 5 GPUs → ~32 tok/s | A running stream holds **53–57 tok/s** instead of dropping to **1.4–2.2 tok/s** |
+| Measured | 27B BF16 (55 GB) over 3 nodes / 5 GPUs → ~32 tok/s | With an 80k-token prompt arriving, a running stream holds **58–60 tok/s** instead of dropping to **~1 tok/s** for 32 s |
 
 The two modes are independent and combine: a deployment can run one, the other, or both.
 
@@ -69,17 +69,19 @@ The panel during a real run: the **decode** instance keeps generating at ~60 tok
 
 ### Measured 2026-11-27
 
-Stack: **27B Q6_K, 100k-token context, 4 slots, MTP speculation**, two nodes of 2× consumer 16 GB GPUs over 10 GbE. One stream is already generating on the decode node when a **cold 32k-token prompt** arrives. Two runs, wall-clock:
+Stack: **27B Q6_K, 100k-token context, 4 slots, MTP speculation**, two nodes of 2× consumer 16 GB GPUs over 10 GbE. One stream is already generating on the decode node when a **cold prompt** arrives — first 32k tokens, then **80k, most of the 100k context**. Two runs of each, wall-clock, cache emptied between cases:
 
-| The 32k prompt goes… | Stream already running | Longest pause between its tokens |
+| The cold prompt goes… | 32k tokens: stream already running | 80k tokens: stream already running |
 |---|---|---|
-| nowhere (stream alone, reference) | 58–60 tok/s | 0.05 s |
-| **straight to the decode node** | **1.4–2.2 tok/s** for ~11 s | 2.8 s |
-| **through the gateway** (prefill node + KV hand-off) | **53–57 tok/s** | 0.28 s |
+| nowhere (stream alone, reference) | 58–60 tok/s | 54–56 tok/s |
+| **straight to the decode node** | **1.4–2.2 tok/s** for ~11 s (pauses up to 2.8 s) | **0.9–1.1 tok/s** for 32 s (pauses up to 4.0 s) |
+| **through the gateway** (prefill node + KV hand-off) | **53–57 tok/s** (longest pause 0.28 s) | **58–60 tok/s** (longest pause 0.50 s) |
 
-What the hand-off costs today: the slot state for 32k tokens is **1.4 GB** and moves in **~2.0 s** (save 0.41 + transfer 1.28 + restore 0.27) — the transfer runs at the 10 GbE limit. That is more than the 0.9 s measured in September because current llama.cpp writes more into the slot file: besides the KV cache it now carries the **context checkpoints** and the **MTP draft state** inline, so the `.dft` sidecar patch below is only needed on the older engine build. Speculation survives the trip: draft acceptance **32 %** after a hand-off vs **33–34 %** when the same prompt is processed directly.
+Without the hand-off, an 80k-token prompt leaves everyone else on that engine with about one token per second for half a minute. With it, they do not notice.
 
-The hand-off does not make a lone request faster — it protects everyone else. The gateway only uses it for **≥ 8k new tokens**; below that, re-prefilling is cheaper than save + transfer + restore.
+What the hand-off costs today: the slot state for 32k tokens is **1.4 GB** and moves in **~2.0 s** (save 0.41 + transfer 1.28 + restore 0.27); for 80k tokens it is **2.6 GB** and **~3.5 s** (0.77 + 2.20 + 0.49) — the transfer runs at the 10 GbE limit. That is more than the 0.9 s measured in September because current llama.cpp writes more into the slot file: besides the KV cache it now carries the **context checkpoints** and the **MTP draft state** inline, so the `.dft` sidecar patch below is only needed on the older engine build. Speculation survives the trip: draft acceptance **32 %** after a hand-off vs **33–34 %** when the same prompt is processed directly.
+
+The hand-off does not make a lone request faster — it protects everyone else: the 80k prompt itself took 38–39 s through the gateway against 32 s sent directly. The gateway only uses it for **≥ 8k new tokens**; below that, re-prefilling is cheaper than save + transfer + restore.
 
 ### First measurements (September 2026, older engine build)
 
