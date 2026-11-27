@@ -63,7 +63,7 @@ One stream is already running when a cold prompt arrives (27B Q6_K, 100k context
 - **Cost of the hand-off:** 2.6 GB moved in ~3.5 s for 80k tokens (1.4 GB in ~2.0 s for 32k), at the 10 GbE limit.
 - **Automatic:** the gateway only hands off when it pays — from 8k new tokens up, and it leaves warm conversations where they are.
 - **Honest trade-off:** the big prompt itself is not faster (38–39 s vs 32 s direct). The gain is for everyone else.
-- **When it matters:** several users or agents sharing an engine, or large cold prompts. One user with a warm conversation rarely triggers it (see below).
+- **When it matters:** several users or agents sharing an engine, or large cold prompts.
 
 <!-- panel screenshot (sanitized: anonymized node labels, no infra IPs) -->
 ![sofmat live panel — decode streaming at ~60 tok/s while the prefill node ingests a 32k-token prompt](assets/panel-prefill-decode-live.png)
@@ -76,9 +76,6 @@ The tables above are controlled tests. This is a real agent workload instead —
 
 - **The prompt cache does most of the work.** Each call reused ~20.8k cached tokens and processed ~125 new ones; first token in **0.33 s** median (0.60 s at p90). A cold turn, with ~17.7k tokens to reprocess, takes **10–12 s**.
 - **sofmat's part is keeping the cache warm:** 867 of 869 calls landed on the slot that already held their conversation. The reuse itself is llama.cpp's.
-- **The KV hand-off fired once in 869 calls.** With a warm history it is rarely needed; it is insurance for the cold, large prompt that arrives while others are generating.
-
-**Not measured:** a head-to-head against a single llama-server on the same workload. These figures do not say "N× faster than llama.cpp", and should not be read that way.
 
 ## How it gets the speed
 
